@@ -9,14 +9,18 @@ import (
 func TestPrivateDemo(t *testing.T) {
 	const secret = "test-password"
 	handler := privateDemo(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.Write([]byte("checkout"))
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}), secret)
 	link := "/review/" + reviewCredential(secret, "eat-together-review-link")
 	request := httptest.NewRequest(http.MethodGet, "https://demo.example"+link, nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/" {
-		t.Fatalf("valid link should redirect to the app, got %d", response.Code)
+	if response.Code != http.StatusOK || response.Header().Get("Location") != "" || response.Body.String() != "checkout" {
+		t.Fatalf("valid link should serve the checkout at the shareable URL, got %d", response.Code)
 	}
 	cookies := response.Result().Cookies()
 	if len(cookies) != 1 || !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].SameSite != http.SameSiteLaxMode {
@@ -31,6 +35,10 @@ func TestPrivateDemo(t *testing.T) {
 		t.Fatal("invalid review link granted access")
 	}
 	for _, path := range []string{"/", "/api/restaurants", "/images/brand-mark.svg"} {
+		authorizedStatus := http.StatusNoContent
+		if path == "/" {
+			authorizedStatus = http.StatusOK
+		}
 		for _, test := range []struct {
 			cookie *http.Cookie
 			status int
@@ -38,7 +46,7 @@ func TestPrivateDemo(t *testing.T) {
 			{nil, http.StatusForbidden},
 			{&http.Cookie{Name: reviewCookie, Value: "wrong"}, http.StatusForbidden},
 			{&http.Cookie{Name: reviewCookie, Value: reviewCredential(secret, "eat-together-review-link")}, http.StatusForbidden},
-			{cookies[0], http.StatusNoContent},
+			{cookies[0], authorizedStatus},
 		} {
 			request := httptest.NewRequest(http.MethodGet, path, nil)
 			if test.cookie != nil {

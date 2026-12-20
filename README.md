@@ -38,7 +38,7 @@ The redesigned frontend focuses on discovery, two restaurant baskets, arrival pr
 
 ## Private cloud deployment
 
-The root `Dockerfile` packages the React frontend and the Go API into a single image. The server reads the platform-assigned `PORT`, and hosted mode requires an `EAT_DEMO_PASSWORD` secret. An unlisted review link grants access to the UI, images and every API endpoint without prompting for a login. The server redirects reviewers to the checkout and saves access in an HTTP-only cookie.
+The root `Dockerfile` packages the React frontend and the Go API into a single image. The server reads the platform-assigned `PORT`, and hosted mode requires an `EAT_DEMO_PASSWORD` secret. An unlisted review link grants access to the UI, images and every API endpoint without prompting for a login. The checkout opens at the review URL and saves access in an HTTP-only cookie, so copying the address preserves the invitation.
 
 Deploy one container instance on a host providing HTTPS. Set `EAT_DEMO_PASSWORD` in its secret environment settings and choose a high-entropy password. For durable simulated sessions, mount a writable volume at `/app/backend/data`, or set `EAT_DATA_DIR` to the volume path. Without a volume, session state may reset when the container is replaced. The app does not require a live Swiggy account or external API credentials.
 
