@@ -1,0 +1,10 @@
+**/node_modules
+frontend/dist
+backend/data
+backend/*.exe
+backend/.gocache
+submission
+.git
+.env
+**/*.log
+**/private-demo-password.txt

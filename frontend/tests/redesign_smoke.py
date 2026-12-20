@@ -1,0 +1,180 @@
+"""Browser regression check for the redesigned checkout (requires local Go server)."""
+
+import os
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright, expect
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CAPTURES = ROOT / "submission" / "demo"
+URL = "http://127.0.0.1:8080"
+
+if "LOCALAPPDATA" in os.environ:
+    browser_cache = Path(os.environ["LOCALAPPDATA"]) / "ms-playwright"
+    if browser_cache.is_dir():
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(browser_cache))
+
+
+def capture(page, filename):
+    page.screenshot(path=str(CAPTURES / filename))
+
+
+def desktop(context):
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(URL, wait_until="networkidle")
+    expect(page.get_by_role("heading", name="What are you craving?")).to_be_visible()
+    expect(page.get_by_role("button", name="Compare delivery timing")).to_be_enabled()
+    expect(page.locator(".discover-card")).to_have_count(4)
+    expect(page.get_by_role("button", name="Groups", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Manage group")).to_have_count(0)
+    expect(page.get_by_text("Student hackathon prototype", exact=False)).to_have_count(0)
+    expect(page.locator(".logo-mark")).to_have_attribute("src", "/images/brand-mark.svg")
+    expect(page.locator(".food-photo").first).to_have_css("background-image", f'url("{URL}/images/food-catalog.png")')
+    capture(page, "redesign-desktop.png")
+
+    search = page.get_by_role("searchbox", name="Search restaurants or dishes")
+    search.fill("paneer")
+    expect(page.locator(".discover-card")).to_have_count(1)
+    expect(page.get_by_role("button", name="Choose Busy Tandoor")).to_be_visible()
+    page.get_by_role("button", name="Clear search").click()
+    page.get_by_role("button", name="Asian", exact=True).click()
+    expect(page.locator(".discover-card")).to_have_count(1)
+    page.get_by_role("button", name="All", exact=True).click()
+    page.get_by_role("button", name="Under 30 min").click()
+    expect(page.locator(".discover-card")).to_have_count(2)
+    page.get_by_role("button", name="Under 30 min").click()
+
+    page.get_by_role("button", name="Veg options", exact=True).click()
+    expect(page.get_by_text("Your meal still contains selected", exact=False)).to_be_visible()
+    page.get_by_role("button", name="Remove non-veg items").click()
+    expect(page.get_by_text("Your meal still contains selected", exact=False)).to_have_count(0)
+    page.get_by_role("button", name="Veg options", exact=True).click()
+    page.get_by_role("button", name="Add Chicken dum biryani").click()
+
+    gap = page.locator("#gap")
+    wait = page.locator("#wait")
+    gap.press("ArrowRight")
+    wait.press("ArrowRight")
+    expect(gap).to_have_value("11")
+    expect(wait).to_have_value("6")
+    expect(gap).to_have_attribute("aria-valuetext", "11 minutes")
+    expect(wait).to_have_attribute("aria-valuetext", "6 minutes")
+    page.locator(".preference-card").screenshot(path=str(CAPTURES / "arrival-preferences.png"))
+
+    page.get_by_role("button", name="Choose Busy Tandoor").click()
+    page.get_by_role("button", name="Replace Biryani Kitchen").click()
+    expect(page.locator("#menu-busy-tandoor")).to_be_visible()
+    page.get_by_role("button", name="Compare delivery timing").click()
+    expect(page.get_by_text("Why coordination is unavailable", exact=True)).to_be_visible()
+    expect(page.get_by_text("Chance of arriving within 11 min", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Edit meal").click()
+    gap.press("ArrowLeft")
+    wait.press("ArrowLeft")
+    expect(gap).to_have_value("10")
+    expect(wait).to_have_value("5")
+    page.get_by_role("button", name="Choose Biryani Kitchen").click()
+    page.get_by_role("button", name="Replace Busy Tandoor").click()
+    page.get_by_role("button", name="Compare delivery timing").click()
+    expect(page.get_by_text("Recommended", exact=True)).to_be_visible()
+    capture(page, "redesign-timing.png")
+    confirm = page.get_by_role("button", name="Confirm order", exact=True)
+    expect(confirm).to_be_disabled()
+    page.get_by_role("checkbox").check()
+    confirm.click()
+    expect(page.get_by_role("heading", name="Order timeline")).to_be_visible()
+    expect(page.get_by_role("heading", name="Event journal")).to_have_count(0)
+    expect(page.get_by_role("heading", name="Reliable state")).to_have_count(0)
+    expect(page.get_by_role("button", name="Advance to arrival")).to_have_count(0)
+    expect(page.get_by_role("button", name="System status")).to_have_count(0)
+    estimate = page.locator(".tracking-hero-eta strong")
+    first_estimate = estimate.inner_text()
+    expect(estimate).not_to_have_text(first_estimate, timeout=6000)
+    capture(page, "redesign-tracking-active.png")
+    page.get_by_role("button", name="Demo Tools", exact=True).click()
+    panel = page.get_by_role("dialog", name="Demo Tools")
+    expect(panel).to_be_visible()
+    expect(panel.get_by_text("MCP connected", exact=True)).to_be_visible()
+    expect(panel.get_by_role("heading", name="Event journal")).to_be_visible()
+    expect(panel.get_by_role("heading", name="Reliable state")).to_be_visible()
+    clock = panel.locator(".demo-clock strong")
+    page.wait_for_timeout(250)
+    paused_at = clock.inner_text()
+    page.wait_for_timeout(1200)
+    expect(clock).to_have_text(paused_at)
+    panel.get_by_role("button", name="+5 min", exact=True).click()
+    expect(clock).not_to_have_text(paused_at)
+    manual_at = clock.inner_text()
+    panel.get_by_role("button", name="Play", exact=True).click()
+    expect(clock).not_to_have_text(manual_at, timeout=4000)
+    panel.get_by_role("button", name="Pause", exact=True).click()
+    capture(page, "redesign-demo-tools.png")
+    panel.get_by_role("button", name="Advance to arrival").click()
+    expect(panel.get_by_text("Complete", exact=True)).to_be_visible()
+    panel.get_by_role("button", name="Close Demo Tools").click()
+    expect(page.get_by_text("Your orders arrived together", exact=True)).to_be_visible()
+    page.evaluate("window.scrollTo(0, 0)")
+    capture(page, "redesign-tracking.png")
+    page.reload(wait_until="networkidle")
+    expect(page.get_by_text("Your orders arrived together", exact=True)).to_be_visible()
+
+    page.get_by_role("button", name="Start a new meal").click()
+    page.get_by_role("button", name="Compare delivery timing").click()
+    page.get_by_role("checkbox").check()
+    confirm.click()
+    expect(page.get_by_role("heading", name="Order timeline")).to_be_visible()
+    page.get_by_role("button", name="Demo Tools", exact=True).click()
+    panel.locator(".disruption").filter(has_text="Biryani Kitchen").get_by_role("button", name="+20m delay").click()
+    expect(panel.get_by_text("LegDelayed", exact=False)).to_be_visible()
+    panel.get_by_role("button", name="Close Demo Tools").click()
+    expect(page.get_by_text("Delivery timing changed", exact=True)).to_be_visible()
+    expect(page.get_by_text("Your orders will continue independently.", exact=False)).to_be_visible()
+    page.evaluate("window.scrollTo(0, 0)")
+    capture(page, "redesign-tracking-fallback.png")
+    page.get_by_role("button", name="Demo Tools", exact=True).click()
+    panel.locator(".disruption").filter(has_text="Biryani Kitchen").get_by_role("button", name="Cancel", exact=True).click()
+    expect(panel.get_by_text("LegCancelled", exact=False)).to_be_visible()
+    panel.get_by_role("button", name="Close Demo Tools").click()
+    expect(page.get_by_text("A restaurant cancelled its order", exact=True)).to_be_visible()
+    expect(page.locator(".customer-leg").filter(has_text="Biryani Kitchen").get_by_text("Cancelled", exact=True)).to_be_visible()
+    expect(page.locator(".customer-leg").filter(has_text="Pizza House").get_by_text("Cancelled", exact=True)).to_have_count(0)
+    assert not errors, errors
+
+
+def mobile(context):
+    page = context.new_page()
+    page.goto(URL, wait_until="networkidle")
+    expect(page.get_by_role("navigation", name="Mobile navigation")).to_be_visible()
+    expect(page.get_by_role("button", name="Compare timing", exact=True)).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    capture(page, "redesign-mobile.png")
+    nav = page.get_by_role("navigation", name="Mobile navigation")
+    expect(nav.get_by_role("button", name="Groups")).to_have_count(0)
+    expect(nav.get_by_role("button")).to_have_count(3)
+    page.get_by_role("button", name="Compare timing", exact=True).click()
+    expect(page.get_by_text("Recommended", exact=True)).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.get_by_role("checkbox").check()
+    page.get_by_role("button", name="Confirm order", exact=True).click()
+    expect(page.get_by_role("heading", name="Order timeline")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    capture(page, "redesign-tracking-mobile.png")
+    page.get_by_role("button", name="Demo Tools", exact=True).click()
+    expect(page.get_by_role("dialog", name="Demo Tools")).to_be_visible()
+    page.get_by_role("button", name="Close Demo Tools").click()
+    expect(page.get_by_role("heading", name="Order timeline")).to_be_visible()
+
+
+if __name__ == "__main__":
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        desktop_context = browser.new_context(viewport={"width": 1440, "height": 1000})
+        desktop(desktop_context)
+        desktop_context.close()
+        mobile_context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+        mobile(mobile_context)
+        mobile_context.close()
+        browser.close()
+        print("Desktop and mobile redesign flows passed")
