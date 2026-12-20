@@ -2,14 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -75,20 +77,41 @@ func main() {
 	}
 }
 
-// privateDemo restricts every UI and API route to invited viewers.
+const reviewCookie = "eat_together_review"
+
+// reviewCredential derives separate credentials for links and browser sessions.
+func reviewCredential(secret, purpose string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(purpose))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// privateDemo grants access through a shareable review link without a sign-in prompt.
 func privateDemo(next http.Handler, password string) http.Handler {
-	expected := sha256.Sum256([]byte(password))
+	invite := reviewCredential(password, "eat-together-review-link")
+	session := reviewCredential(password, "eat-together-review-cookie")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, supplied, ok := r.BasicAuth()
-		actual := sha256.Sum256([]byte(supplied))
-		if !ok || user != "eat-together" || subtle.ConstantTimeCompare(expected[:], actual[:]) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="Eat Together private demo", charset="UTF-8"`)
-			w.Header().Set("Cache-Control", "no-store")
-			http.Error(w, "Private demo. Sign in with the provided credentials.", http.StatusUnauthorized)
-			return
-		}
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if token, found := strings.CutPrefix(r.URL.Path, "/review/"); found {
+			if r.Method != http.MethodGet || !hmac.Equal([]byte(token), []byte(invite)) {
+				http.Error(w, "Review link is invalid.", http.StatusNotFound)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{
+				Name: reviewCookie, Value: session, Path: "/", HttpOnly: true,
+				Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+				SameSite: http.SameSiteLaxMode, MaxAge: 30 * 24 * 60 * 60,
+			})
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		cookie, err := r.Cookie(reviewCookie)
+		if err != nil || !hmac.Equal([]byte(cookie.Value), []byte(session)) {
+			http.Error(w, "Private Eat Together demo. Open the review link provided with the submission.", http.StatusForbidden)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
