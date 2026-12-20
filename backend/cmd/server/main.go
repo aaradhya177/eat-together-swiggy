@@ -7,10 +7,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -30,10 +34,12 @@ func main() {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		log.Fatal(err)
 	}
-	db, err := store.Open("file:" + filepath.ToSlash(filepath.Join(dataDir, "demo.db")) + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	dbPath := filepath.Join(dataDir, "demo.db")
+	db, err := store.Open("file:" + filepath.ToSlash(dbPath) + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		log.Fatal(err)
 	}
+	_ = os.Chmod(dbPath, 0600)
 	defer db.Close()
 	food, err := provider.NewMCP(ctx)
 	if err != nil {
@@ -44,7 +50,7 @@ func main() {
 	mux.Handle("/api/", api.New(db, food))
 	frontend := filepath.Join("..", "frontend", "dist")
 	if _, err := os.Stat(filepath.Join(frontend, "index.html")); err == nil {
-		mux.Handle("/", http.FileServer(http.Dir(frontend)))
+		mux.Handle("/", staticHandler(frontend))
 	} else {
 		mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "Frontend not built. Run npm run dev or npm run build in frontend.", 503)
@@ -56,14 +62,20 @@ func main() {
 	} else if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
+	trustProxy := os.Getenv("EAT_TRUST_PROXY") == "1" || strings.EqualFold(os.Getenv("EAT_TRUST_PROXY"), "true") || os.Getenv("PORT") != ""
 	var handler http.Handler = mux
 	password := os.Getenv("EAT_DEMO_PASSWORD")
-	if os.Getenv("PORT") != "" && password == "" {
+	hosted := os.Getenv("PORT") != "" || !isLoopbackAddr(addr)
+	if hosted && password == "" {
 		log.Fatal("Hosted demo requires EAT_DEMO_PASSWORD for private access")
+	}
+	if hosted && len(password) < 16 {
+		log.Fatal("Hosted demo requires EAT_DEMO_PASSWORD of at least 16 characters")
 	}
 	if password != "" {
 		handler = privateDemo(mux, password)
 	}
+	handler = securityHeaders(handler, trustProxy, password != "")
 	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -77,7 +89,70 @@ func main() {
 	}
 }
 
-const reviewCookie = "eat_together_review"
+const defaultReviewCookie = "eat_together_review"
+const defaultReviewMaxAge = 7 * 24 * 60 * 60 // 7 days (reduced from 30 days)
+const reviewCookie = defaultReviewCookie
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isHTTPS(r *http.Request, trustProxy bool) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return trustProxy && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func securityHeaders(next http.Handler, trustProxy, isPrivate bool) http.Handler {
+	const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Content-Security-Policy", csp)
+		if isHTTPS(r, trustProxy) {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if isPrivate {
+			h.Set("X-Robots-Tag", "noindex, nofollow")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// staticHandler prevents directory listings and sets private immutable caching on hashed assets.
+func staticHandler(root string) http.Handler {
+	fs := http.FileServer(http.Dir(root))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clean := path.Clean("/" + r.URL.Path)
+		if clean != "/" && strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		full := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(clean, "/")))
+		if info, err := os.Stat(full); err == nil && info.IsDir() && clean != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasPrefix(clean, "/assets/") {
+			w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+		}
+		fs.ServeHTTP(w, r)
+	})
+}
 
 // reviewCredential derives separate credentials for links and browser sessions.
 func reviewCredential(secret, purpose string) string {
@@ -86,34 +161,78 @@ func reviewCredential(secret, purpose string) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+func reviewCookieConfig() (string, int) {
+	name := os.Getenv("EAT_REVIEW_COOKIE_NAME")
+	if name == "" {
+		name = defaultReviewCookie
+	}
+	maxAge := defaultReviewMaxAge
+	if raw := os.Getenv("EAT_REVIEW_COOKIE_MAX_AGE_SECONDS"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 30*24*60*60 {
+			maxAge = n
+		}
+	}
+	return name, maxAge
+}
+
 // privateDemo grants access through a shareable review link without a sign-in prompt.
 func privateDemo(next http.Handler, password string) http.Handler {
 	invite := reviewCredential(password, "eat-together-review-link")
 	session := reviewCredential(password, "eat-together-review-cookie")
+	cookieName, maxAge := reviewCookieConfig()
+	trustProxy := os.Getenv("EAT_TRUST_PROXY") == "1" || strings.EqualFold(os.Getenv("EAT_TRUST_PROXY"), "true") || os.Getenv("PORT") != ""
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "private, no-store")
+		if !strings.HasPrefix(r.URL.Path, "/assets/") {
+			w.Header().Set("Cache-Control", "private, no-store")
+		}
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		if token, found := strings.CutPrefix(r.URL.Path, "/review/"); found {
-			if r.Method != http.MethodGet || !hmac.Equal([]byte(token), []byte(invite)) {
-				http.Error(w, "Review link is invalid.", http.StatusNotFound)
+		if r.URL.Path == "/review/logout" && r.Method == http.MethodPost {
+			if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+				http.Error(w, "Cross-origin logout denied.", http.StatusForbidden)
 				return
 			}
+			if origin := r.Header.Get("Origin"); origin != "" {
+				u, err := url.Parse(origin)
+				expectedScheme := "http"
+				if isHTTPS(r, trustProxy) {
+					expectedScheme = "https"
+				}
+				if err != nil || !strings.EqualFold(u.Scheme, expectedScheme) || !strings.EqualFold(u.Host, r.Host) {
+					http.Error(w, "Cross-origin logout denied.", http.StatusForbidden)
+					return
+				}
+			}
 			http.SetCookie(w, &http.Cookie{
-				Name: reviewCookie, Value: session, Path: "/", HttpOnly: true,
-				Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
-				SameSite: http.SameSiteLaxMode, MaxAge: 30 * 24 * 60 * 60,
+				Name: cookieName, Value: "", Path: "/", HttpOnly: true,
+				Secure: isHTTPS(r, trustProxy), SameSite: http.SameSiteLaxMode, MaxAge: -1,
 			})
-			// Serve the checkout at the original review URL so copying the address
-			// from a browser always preserves access for the next reviewer.
-			checkout := r.Clone(r.Context())
-			checkout.URL.Path = "/"
-			checkout.URL.RawPath = ""
-			next.ServeHTTP(w, checkout)
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		cookie, err := r.Cookie(reviewCookie)
+		if r.URL.Path != "/review/logout" {
+			if token, found := strings.CutPrefix(r.URL.Path, "/review/"); found {
+				if r.Method != http.MethodGet || !hmac.Equal([]byte(token), []byte(invite)) {
+					http.Error(w, "Review link is invalid.", http.StatusNotFound)
+					return
+				}
+				http.SetCookie(w, &http.Cookie{
+					Name: cookieName, Value: session, Path: "/", HttpOnly: true,
+					Secure:   isHTTPS(r, trustProxy),
+					SameSite: http.SameSiteLaxMode, MaxAge: maxAge,
+				})
+				// Serve the checkout at the original review URL so copying the address
+				// from a browser always preserves access for the next reviewer.
+				checkout := r.Clone(r.Context())
+				checkout.URL.Path = "/"
+				checkout.URL.RawPath = ""
+				next.ServeHTTP(w, checkout)
+				return
+			}
+		}
+		cookie, err := r.Cookie(cookieName)
 		if err != nil || !hmac.Equal([]byte(cookie.Value), []byte(session)) {
+			w.Header().Set("Cache-Control", "private, no-store")
 			if r.Method == http.MethodGet && r.URL.Path == "/" {
 				showReviewAccessPage(w)
 				return

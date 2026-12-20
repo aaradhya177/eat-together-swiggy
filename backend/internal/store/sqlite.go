@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"eat-together/backend/internal/domain"
 	_ "modernc.org/sqlite"
@@ -36,6 +37,10 @@ func Open(dsn string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, owner_hash TEXT NOT NULL, version INTEGER NOT NULL, state_json TEXT NOT NULL
 );
@@ -52,7 +57,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS single_release ON events(execution_id, restaur
 		db.Close()
 		return nil, err
 	}
+	if err = ensureUpdatedAt(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db}, nil
+}
+
+func ensureUpdatedAt(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(sessions)")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "updated_at" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasCol {
+		if _, err := db.Exec("ALTER TABLE sessions ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -63,8 +103,33 @@ func (s *Store) Create(ctx context.Context, owner string) (domain.Session, error
 	if err != nil {
 		return session, err
 	}
-	_, err = s.db.ExecContext(ctx, "INSERT INTO sessions(id,owner_hash,version,state_json) VALUES(?,?,?,?)", session.ID, ownerHash(owner), session.Version, data)
+	_, err = s.db.ExecContext(ctx, "INSERT INTO sessions(id,owner_hash,version,state_json,updated_at) VALUES(?,?,?,?,?)", session.ID, ownerHash(owner), session.Version, data, time.Now().Unix())
 	return session, err
+}
+
+func (s *Store) PruneExpired(ctx context.Context, maxAge time.Duration) (int64, error) {
+	if maxAge <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().Add(-maxAge).Unix()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	// Remove dependent rows first to satisfy foreign key constraints.
+	if _, err := tx.ExecContext(ctx, "DELETE FROM events WHERE session_id IN (SELECT id FROM sessions WHERE updated_at > 0 AND updated_at < ?)", cutoff); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM plans WHERE session_id IN (SELECT id FROM sessions WHERE updated_at > 0 AND updated_at < ?)", cutoff); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE updated_at > 0 AND updated_at < ?", cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, tx.Commit()
 }
 
 type querier interface {
@@ -103,6 +168,21 @@ func load(ctx context.Context, q querier, id, owner string) (domain.Session, err
 		session.Events = append(session.Events, event)
 	}
 	return session, rows.Err()
+}
+
+func (s *Store) ExistsForOwner(ctx context.Context, id, owner string) error {
+	var found int
+	err := s.db.QueryRowContext(ctx, "SELECT 1 FROM sessions WHERE id=? AND owner_hash=?", id, ownerHash(owner)).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) Count(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions").Scan(&n)
+	return n, err
 }
 
 func (s *Store) Get(ctx context.Context, id, owner string) (domain.Session, error) {
@@ -165,7 +245,7 @@ func (s *Store) Update(ctx context.Context, id, owner string, apply func(*domain
 	if err != nil {
 		return v, err
 	}
-	result, err := tx.ExecContext(ctx, "UPDATE sessions SET version=?,state_json=? WHERE id=? AND version=?", v.Version, data, id, previousVersion)
+	result, err := tx.ExecContext(ctx, "UPDATE sessions SET version=?,state_json=?,updated_at=? WHERE id=? AND owner_hash=? AND version=?", v.Version, data, time.Now().Unix(), id, ownerHash(owner), previousVersion)
 	if err != nil {
 		return v, err
 	}

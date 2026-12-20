@@ -55,11 +55,20 @@ func Confirm(s *domain.Session, planID string, version int, mode, key string, co
 	return nil
 }
 
+const (
+	MaxClockMinute = 180
+	MaxEvents      = 500
+	MaxLegETA      = 180.0
+)
+
 func Advance(s *domain.Session, target int) error {
 	if s.Execution == nil {
 		return errors.New("confirm a plan first")
 	}
-	if target < s.Execution.Clock || target > 180 {
+	if s.Execution.State == "complete" || s.Execution.State == "partial" {
+		return nil
+	}
+	if target < s.Execution.Clock || target > MaxClockMinute {
 		return errors.New("clock must move forward to a minute at or below 180")
 	}
 	advance(s, target)
@@ -122,8 +131,20 @@ func Disrupt(s *domain.Session, kind, id, commandID string) error {
 	if commandID == "" || len(commandID) > 100 {
 		return errors.New("command ID required")
 	}
+	expectedType := ""
+	switch kind {
+	case "delay":
+		expectedType = "LegDelayed"
+	case "cancel":
+		expectedType = "LegCancelled"
+	default:
+		return errors.New("unsupported demo event")
+	}
 	for _, event := range s.Events {
 		if event.ID == "command-"+s.Execution.ID+"-"+commandID {
+			if event.Type != expectedType || event.RestaurantID != id {
+				return errors.New("command ID already used for a different action")
+			}
 			return nil
 		}
 	}
@@ -138,9 +159,15 @@ func Disrupt(s *domain.Session, kind, id, commandID string) error {
 	if leg == nil || leg.State == "cancelled" || leg.State == "delivered" {
 		return errors.New("child order is already terminal or unknown")
 	}
+	if len(s.Events) >= MaxEvents {
+		return errors.New("maximum event limit reached for this demo session")
+	}
 	switch kind {
 	case "delay":
-		leg.ETA += 20
+		if leg.ETA >= MaxLegETA {
+			return errors.New("maximum simulated delay reached for this order")
+		}
+		leg.ETA = math.Min(MaxLegETA, leg.ETA+20)
 		appendEvent(s, "LegDelayed", id, leg.Name+" reported a 20-minute delay")
 	case "cancel":
 		leg.State = "cancelled"
