@@ -91,7 +91,7 @@ export async function api<T>(
   const data = await response
     .json()
     .catch(() => ({
-      error: "The Go backend is unavailable. Check that it is running.",
+      error: "The service is temporarily unavailable. Please try again.",
     }));
   if (!response.ok)
     throw new Error(data.error || `Request failed (${response.status})`);

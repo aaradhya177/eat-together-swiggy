@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"eat-together/backend/internal/domain"
@@ -19,15 +23,72 @@ import (
 	"eat-together/backend/internal/store"
 )
 
-const cookieName = "eat_together_owner"
+const defaultCookieName = "eat_together_owner"
+const maxBudgetPaise = 100_000_000 // ₹10,00,000 upper bound for demo budgets
 
 type Server struct {
-	store *store.Store
-	food  provider.FoodProvider
+	store          *store.Store
+	food           provider.FoodProvider
+	cookieName     string
+	trustProxy     bool
+	maxSessions    int
+	sessionTTL     time.Duration
+	pruneMu        sync.Mutex
+	lastPrune      time.Time
+	sessionLimiter *rateLimiter
+	planLimiter    *rateLimiter
+	eventLimiter   *rateLimiter
+}
+
+func isHTTPS(r *http.Request, trustProxy bool) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return trustProxy && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func isValidHexID(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func New(db *store.Store, food provider.FoodProvider) http.Handler {
-	s := &Server{store: db, food: food}
+	cookieName := os.Getenv("EAT_OWNER_COOKIE_NAME")
+	if cookieName == "" {
+		cookieName = defaultCookieName
+	}
+	trustProxy := os.Getenv("EAT_TRUST_PROXY") == "1" || strings.EqualFold(os.Getenv("EAT_TRUST_PROXY"), "true") || os.Getenv("PORT") != ""
+	maxSessions := 0
+	if raw := os.Getenv("EAT_MAX_SESSIONS"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			maxSessions = n
+		}
+	}
+	sessionTTL := 24 * time.Hour
+	if raw := os.Getenv("EAT_SESSION_TTL_HOURS"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			sessionTTL = time.Duration(n) * time.Hour
+		}
+	}
+	s := &Server{
+		store:          db,
+		food:           food,
+		cookieName:     cookieName,
+		trustProxy:     trustProxy,
+		maxSessions:    maxSessions,
+		sessionTTL:     sessionTTL,
+		sessionLimiter: newRateLimiter(0.5, 10, 10000, 10*time.Minute),
+		planLimiter:    newRateLimiter(0.5, 5, 10000, 10*time.Minute),
+		eventLimiter:   newRateLimiter(3.0, 15, 10000, 10*time.Minute),
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
 		respond(w, 200, map[string]string{"status": "ok", "mode": "local simulation"})
@@ -44,13 +105,36 @@ func New(db *store.Store, food provider.FoodProvider) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.Method != "GET" && r.Method != "HEAD" {
+			if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+				_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
+				fail(w, 403, errors.New("cross-origin mutation denied"))
+				return
+			}
 			if origin := r.Header.Get("Origin"); origin != "" {
 				u, err := url.Parse(origin)
-				if err != nil || u.Host != r.Host {
+				expectedScheme := "http"
+				if isHTTPS(r, s.trustProxy) {
+					expectedScheme = "https"
+				}
+				if err != nil || !strings.EqualFold(u.Scheme, expectedScheme) || !strings.EqualFold(u.Host, r.Host) {
+					_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
 					fail(w, 403, errors.New("cross-origin mutation denied"))
 					return
 				}
+			}
+			if ct := r.Header.Get("Content-Type"); ct != "" {
+				mediaType, _, err := mime.ParseMediaType(ct)
+				if err != nil || mediaType != "application/json" {
+					_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
+					fail(w, 415, errors.New("content type must be application/json"))
+					return
+				}
+			} else if r.ContentLength > 0 {
+				_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
+				fail(w, 415, errors.New("content type must be application/json"))
+				return
 			}
 		}
 		mux.ServeHTTP(w, r)
@@ -72,7 +156,12 @@ func decode(w http.ResponseWriter, r *http.Request, d any) bool {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(d); err != nil {
-		fail(w, 400, errors.New("invalid request: "+err.Error()))
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			fail(w, 413, errors.New("request body too large"))
+			return false
+		}
+		fail(w, 400, errors.New("invalid JSON request body"))
 		return false
 	}
 	if err := dec.Decode(new(any)); err != io.EOF {
@@ -82,26 +171,67 @@ func decode(w http.ResponseWriter, r *http.Request, d any) bool {
 	return true
 }
 
-func owner(r *http.Request) string {
-	c, err := r.Cookie(cookieName)
-	if err != nil || len(c.Value) != 32 {
+func (s *Server) owner(r *http.Request) string {
+	c, err := r.Cookie(s.cookieName)
+	if err != nil || !isValidHexID(c.Value) {
 		return ""
 	}
 	return c.Value
 }
 
+func (s *Server) checkRate(w http.ResponseWriter, lim *rateLimiter, key string) bool {
+	if !lim.allow(key) {
+		w.Header().Set("Retry-After", "1")
+		fail(w, 429, errors.New("too many requests; please retry shortly"))
+		return false
+	}
+	return true
+}
+
+func (s *Server) maybePrune(ctx context.Context) {
+	if s.sessionTTL <= 0 {
+		return
+	}
+	s.pruneMu.Lock()
+	if time.Since(s.lastPrune) < 5*time.Minute {
+		s.pruneMu.Unlock()
+		return
+	}
+	s.lastPrune = time.Now()
+	s.pruneMu.Unlock()
+	_, _ = s.store.PruneExpired(ctx, s.sessionTTL)
+}
+
 func (s *Server) create(w http.ResponseWriter, r *http.Request) {
-	token := owner(r)
+	if !s.checkRate(w, s.sessionLimiter, "session:"+clientKey(r, s.trustProxy)) {
+		return
+	}
+	s.maybePrune(r.Context())
+	if s.maxSessions > 0 {
+		if n, err := s.store.Count(r.Context()); err == nil && n >= s.maxSessions {
+			fail(w, 429, errors.New("maximum active demo sessions reached"))
+			return
+		}
+	}
+	token := s.owner(r)
 	if token == "" {
 		token = store.ID()
-		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", SameSite: http.SameSiteStrictMode, MaxAge: 86400})
+		http.SetCookie(w, &http.Cookie{
+			Name:     s.cookieName,
+			Value:    token,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   isHTTPS(r, s.trustProxy),
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   86400,
+		})
 	}
 	v, err := s.store.Create(r.Context(), token)
 	if err != nil {
 		fail(w, 500, errors.New("could not create session"))
 		return
 	}
-	respond(w, 201, v)
+	respondSession(w, 201, v)
 }
 
 func (s *Server) restaurants(w http.ResponseWriter, r *http.Request) {
@@ -132,16 +262,28 @@ func (s *Server) menu(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
-	if owner(r) == "" {
+	own := s.owner(r)
+	if own == "" {
 		fail(w, 401, errors.New("session owner required"))
 		return
 	}
-	v, err := s.store.Get(r.Context(), r.PathValue("id"), owner(r))
+	v, err := s.store.Get(r.Context(), r.PathValue("id"), own)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	respond(w, 200, v)
+	respondSession(w, 200, v)
+}
+
+func respondSession(w http.ResponseWriter, status int, v domain.Session) {
+	// Keep Execution.Key persisted in SQLite state_json for idempotency across restarts,
+	// while stripping it from API JSON responses so the caller never gets it echoed back.
+	if v.Execution != nil {
+		execCopy := *v.Execution
+		execCopy.Key = ""
+		v.Execution = &execCopy
+	}
+	respond(w, status, v)
 }
 
 func writeStoreError(w http.ResponseWriter, err error) {
@@ -153,21 +295,27 @@ func writeStoreError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) mutate(w http.ResponseWriter, r *http.Request, fn func(*domain.Session) error) {
-	if owner(r) == "" {
+	own := s.owner(r)
+	if own == "" {
 		fail(w, 401, errors.New("session owner required"))
 		return
 	}
-	v, err := s.store.Update(r.Context(), r.PathValue("id"), owner(r), fn)
+	v, err := s.store.Update(r.Context(), r.PathValue("id"), own, fn)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
-	respond(w, 200, v)
+	respondSession(w, 200, v)
 }
 
 func (s *Server) baskets(w http.ResponseWriter, r *http.Request) {
-	if owner(r) == "" {
+	own := s.owner(r)
+	if own == "" {
 		fail(w, 401, errors.New("session owner required"))
+		return
+	}
+	if err := s.store.ExistsForOwner(r.Context(), r.PathValue("id"), own); err != nil {
+		writeStoreError(w, err)
 		return
 	}
 	var req struct {
@@ -182,7 +330,7 @@ func (s *Server) baskets(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, errors.New("select two restaurants"))
 		return
 	}
-	if req.Limits.GapMinutes < 5 || req.Limits.GapMinutes > 20 || req.Limits.MaxExtraMinutes < 0 || req.Limits.MaxExtraMinutes > 15 || req.Limits.BudgetPaise < 0 {
+	if req.Limits.GapMinutes < 5 || req.Limits.GapMinutes > 20 || req.Limits.MaxExtraMinutes < 0 || req.Limits.MaxExtraMinutes > 15 || req.Limits.BudgetPaise < 0 || req.Limits.BudgetPaise > maxBudgetPaise {
 		fail(w, 400, errors.New("invalid meal limits"))
 		return
 	}
@@ -241,6 +389,14 @@ func (s *Server) baskets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) plans(w http.ResponseWriter, r *http.Request) {
+	own := s.owner(r)
+	if own == "" {
+		fail(w, 401, errors.New("session owner required"))
+		return
+	}
+	if !s.checkRate(w, s.planLimiter, "plan:"+r.PathValue("id")) {
+		return
+	}
 	var req struct {
 		Version int `json:"version"`
 	}
@@ -275,6 +431,10 @@ func (s *Server) plans(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) confirm(w http.ResponseWriter, r *http.Request) {
+	if s.owner(r) == "" {
+		fail(w, 401, errors.New("session owner required"))
+		return
+	}
 	var req struct {
 		PlanID  string `json:"planId"`
 		Version int    `json:"version"`
@@ -291,6 +451,14 @@ func (s *Server) confirm(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	own := s.owner(r)
+	if own == "" {
+		fail(w, 401, errors.New("session owner required"))
+		return
+	}
+	if !s.checkRate(w, s.eventLimiter, "event:"+r.PathValue("id")) {
+		return
+	}
 	var req struct {
 		Kind         string `json:"kind"`
 		Target       int    `json:"targetMinute"`

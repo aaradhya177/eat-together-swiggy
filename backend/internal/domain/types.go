@@ -105,7 +105,7 @@ type Execution struct {
 	ID       string `json:"id"`
 	PlanID   string `json:"planId"`
 	Mode     string `json:"mode"`
-	Key      string `json:"confirmationKey"`
+	Key      string `json:"confirmationKey,omitempty"`
 	Clock    int    `json:"clock"`
 	State    string `json:"state"`
 	Fallback string `json:"fallback,omitempty"`
