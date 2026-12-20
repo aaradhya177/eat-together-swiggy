@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"eat-together/backend/internal/domain"
 	"eat-together/backend/internal/provider"
@@ -271,5 +272,13 @@ func TestProxyAwareClientKeyAndSessionPruning(t *testing.T) {
 	}
 	if _, err := db.Get(context.Background(), s1.ID, strings.Repeat("a", 32)); err != nil {
 		t.Fatalf("fresh session missing: %v", err)
+	}
+	// Backdate via PruneExpired boundary: prove an expired session is actually deleted.
+	time.Sleep(1100 * time.Millisecond)
+	if n, err := db.PruneExpired(context.Background(), 1*time.Millisecond); err != nil || n != 1 {
+		t.Fatalf("expired session not pruned: n=%d err=%v", n, err)
+	}
+	if err := db.ExistsForOwner(context.Background(), s1.ID, strings.Repeat("a", 32)); err != store.ErrNotFound {
+		t.Fatalf("expected ErrNotFound after prune, got %v", err)
 	}
 }

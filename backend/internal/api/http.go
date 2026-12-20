@@ -131,7 +131,7 @@ func New(db *store.Store, food provider.FoodProvider) http.Handler {
 					fail(w, 415, errors.New("content type must be application/json"))
 					return
 				}
-			} else if r.ContentLength > 0 {
+			} else if r.ContentLength != 0 && r.Body != http.NoBody {
 				_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
 				fail(w, 415, errors.New("content type must be application/json"))
 				return
@@ -394,7 +394,11 @@ func (s *Server) plans(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, errors.New("session owner required"))
 		return
 	}
-	if !s.checkRate(w, s.planLimiter, "plan:"+r.PathValue("id")) {
+	if err := s.store.ExistsForOwner(r.Context(), r.PathValue("id"), own); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !s.checkRate(w, s.planLimiter, "plan:"+own) {
 		return
 	}
 	var req struct {
@@ -456,7 +460,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, errors.New("session owner required"))
 		return
 	}
-	if !s.checkRate(w, s.eventLimiter, "event:"+r.PathValue("id")) {
+	if err := s.store.ExistsForOwner(r.Context(), r.PathValue("id"), own); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !s.checkRate(w, s.eventLimiter, "event:"+own) {
 		return
 	}
 	var req struct {

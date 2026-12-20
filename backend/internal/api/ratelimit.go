@@ -79,8 +79,11 @@ func clientKey(r *http.Request, trustProxy bool) string {
 			}
 		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			for _, part := range strings.Split(xff, ",") {
-				if ip := net.ParseIP(strings.TrimSpace(part)); ip != nil {
+			// Use the rightmost valid IP (appended by the trusted edge proxy) rather
+			// than the client-spoofable leftmost prefix.
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := net.ParseIP(strings.TrimSpace(parts[i])); ip != nil {
 					return ip.String()
 				}
 			}

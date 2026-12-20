@@ -232,6 +232,7 @@ func privateDemo(next http.Handler, password string) http.Handler {
 		}
 		cookie, err := r.Cookie(cookieName)
 		if err != nil || !hmac.Equal([]byte(cookie.Value), []byte(session)) {
+			w.Header().Set("Cache-Control", "private, no-store")
 			if r.Method == http.MethodGet && r.URL.Path == "/" {
 				showReviewAccessPage(w)
 				return
